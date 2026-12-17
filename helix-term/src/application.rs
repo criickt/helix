@@ -295,6 +295,12 @@ impl Application {
     where
         S: Stream<Item = std::io::Result<TerminalEvent>> + Unpin,
     {
+        // Syntax trees that finished building while the application was starting, those of
+        // languages that compile quickly, are there in the first frame.
+        while let Some(built) = self.editor.background_syntax.try_next() {
+            self.editor.install_syntax(built);
+        }
+
         self.render().await;
 
         loop {
@@ -324,6 +330,9 @@ impl Application {
                     };
                 }
                 Some(event) = input_stream.next() => {
+                    if matches!(event, Ok(TerminalEvent::Key(_) | TerminalEvent::Paste(_))) {
+                        self.finish_background_syntax().await;
+                    }
                     self.handle_terminal_events(event).await;
                 }
                 Some(callback) = self.jobs.callbacks.recv() => {
@@ -358,7 +367,11 @@ impl Application {
                         // set in `handle_document_write`) can run before the `DocumentSavedEvent` is processed. Slow file I/O on Windows
                         // (atomic_save's rename/fsync dance over the still-open temp file) makes this race observable.
                         // Errors produce an event too, so it cannot hang.
-                        if _idle_handled && self.editor.write_count == 0 {
+                        // Likewise while the syntax tree of a document is still being built.
+                        if _idle_handled
+                            && self.editor.write_count == 0
+                            && self.editor.background_syntax.pending() == 0
+                        {
                             return true;
                         }
                     }
@@ -680,6 +693,10 @@ impl Application {
                     self.render().await;
                 }
             }
+            EditorEvent::SyntaxBuilt(built) => {
+                self.editor.install_syntax(built);
+                self.render().await;
+            }
             EditorEvent::Redraw => {
                 self.render().await;
             }
@@ -695,6 +712,19 @@ impl Application {
         }
 
         false
+    }
+
+    /// Waits for the syntax trees that are still being built for freshly opened documents.
+    /// Input is handled after this, as if the documents had been opened with their trees.
+    async fn finish_background_syntax(&mut self) {
+        if self.editor.background_syntax.pending() == 0 {
+            return;
+        }
+        while self.editor.background_syntax.pending() > 0 {
+            let built = self.editor.background_syntax.next().await;
+            self.editor.install_syntax(built);
+        }
+        self.render().await;
     }
 
     pub async fn handle_terminal_events(&mut self, event: std::io::Result<TerminalEvent>) {

@@ -1,5 +1,6 @@
 use crate::{
     annotations::diagnostics::{DiagnosticFilter, InlineDiagnosticsConfig},
+    background_syntax::{BackgroundSyntax, BuiltSyntax},
     clipboard::ClipboardProvider,
     document::{
         DocumentOpenError, DocumentSavedEventFuture, DocumentSavedEventResult, Mode, SavePoint,
@@ -1272,6 +1273,8 @@ pub struct Editor {
     pub breakpoints: HashMap<PathBuf, Vec<Breakpoint>>,
 
     pub syn_loader: Arc<ArcSwap<syntax::Loader>>,
+    /// Syntax trees of freshly opened documents that are being built off the main thread.
+    pub background_syntax: BackgroundSyntax,
     pub theme_loader: Arc<theme::Loader>,
     /// last_theme is used for theme previews. We store the current theme here,
     /// and if previewing is cancelled, we can return to it.
@@ -1329,6 +1332,7 @@ pub enum EditorEvent {
     ConfigEvent(ConfigEvent),
     LanguageServerMessage((LanguageServerId, Call)),
     DebuggerEvent((DebugAdapterId, dap::Payload)),
+    SyntaxBuilt(BuiltSyntax),
     IdleTimer,
     Redraw,
 }
@@ -1420,6 +1424,7 @@ impl Editor {
             debug_adapters: dap::registry::Registry::new(),
             breakpoints: HashMap::new(),
             syn_loader,
+            background_syntax: BackgroundSyntax::default(),
             theme_loader,
             last_theme: None,
             last_selection: None,
@@ -2084,10 +2089,25 @@ impl Editor {
             let mut doc = Document::open(
                 &path,
                 None,
-                true,
+                false,
                 self.config.clone(),
                 self.syn_loader.clone(),
             )?;
+
+            // Compiling the queries of a language for the first time is slow. In that case
+            // only the language is resolved here: the document starts out as plain text and
+            // its syntax tree is built in the background (see `background_syntax`).
+            let loader = self.syn_loader.load_full();
+            let language_config = doc.detect_language_config(&loader);
+            let build_in_background = language_config
+                .as_ref()
+                .is_some_and(|config| !loader.is_syntax_config_loaded(config.language()));
+            if build_in_background {
+                doc.language = language_config;
+            } else {
+                doc.set_language(language_config, &loader);
+            }
+            doc.detect_indent_and_line_ending();
 
             let diagnostics =
                 Editor::doc_diagnostics(&self.language_servers, &self.diagnostics, &doc);
@@ -2105,6 +2125,15 @@ impl Editor {
             );
 
             let id = self.new_document(doc);
+            if build_in_background
+                && !self
+                    .background_syntax
+                    .build(&self.documents[&id], loader.clone())
+            {
+                // without a runtime to build it on, the tree is built right here
+                let doc = doc_mut!(self, &id);
+                doc.set_language(doc.language.clone(), &loader);
+            }
             self.launch_language_servers(id);
 
             helix_event::dispatch(DocumentDidOpen {
@@ -2455,6 +2484,9 @@ impl Editor {
                 }
                 Some(event) = self.debug_adapters.incoming.next() => {
                     return EditorEvent::DebuggerEvent(event)
+                }
+                built = self.background_syntax.next() => {
+                    return EditorEvent::SyntaxBuilt(built)
                 }
 
                 _ = helix_event::redraw_requested() => {

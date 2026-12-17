@@ -25,7 +25,7 @@ use tree_house::{
         query::{InvalidPredicateError, UserPredicate},
         Capture, Grammar, InactiveQueryCursor, InputEdit, Node, Pattern, Query, RopeInput, Tree,
     },
-    Error, InjectionLanguageMarker, LanguageConfig as SyntaxConfig, Layer,
+    Error, InjectionLanguageMarker, InjectionsQuery, LanguageConfig as SyntaxConfig, Layer,
 };
 
 use crate::{indent::IndentQuery, tree_sitter, ChangeSet, Language};
@@ -77,7 +77,7 @@ impl LanguageData {
         let highlight_query_text = read_query(name, "highlights.scm");
         let injection_query_text = read_query(name, "injections.scm");
         let local_query_text = read_query(name, "locals.scm");
-        let config = SyntaxConfig::new(
+        let config = compile_queries(
             grammar,
             &highlight_query_text,
             &injection_query_text,
@@ -238,6 +238,57 @@ impl LanguageData {
     }
 }
 
+/// Compiles the highlight and the injection queries of a language at the same time.
+///
+/// Analyzing a large query takes tree-sitter a long time (tens of milliseconds for each of
+/// Rust's two) and nothing of that language can be highlighted until both are done.
+fn compile_queries(
+    grammar: Grammar,
+    highlight_query_text: &str,
+    injection_query_text: &str,
+    local_query_text: &str,
+) -> Result<SyntaxConfig, tree_house::tree_sitter::query::ParseError> {
+    let sequential = || {
+        SyntaxConfig::new(
+            grammar,
+            highlight_query_text,
+            injection_query_text,
+            local_query_text,
+        )
+    };
+    if highlight_query_text.is_empty() || injection_query_text.is_empty() {
+        return sequential();
+    }
+
+    std::thread::scope(|scope| {
+        // `HighlightQuery::new` is private to tree-house. A config without injections is how
+        // to get at the highlight query alone.
+        let highlights = std::thread::Builder::new()
+            .name("highlight-query".into())
+            .spawn_scoped(scope, || {
+                SyntaxConfig::new(grammar, highlight_query_text, "", local_query_text)
+            });
+        let Ok(highlights) = highlights else {
+            // no thread to be had: one after the other
+            return sequential();
+        };
+        let injection_query = InjectionsQuery::new(grammar, injection_query_text, local_query_text);
+        let highlights = highlights
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+        // NOTE: the error of the injection query comes first, as in `LanguageConfig::new`: it
+        // is the more readable one if the locals query has an issue.
+        let injection_query = injection_query?;
+        let highlight_query = highlights?.highlight_query;
+        Ok(SyntaxConfig {
+            grammar,
+            highlight_query,
+            injection_query,
+        })
+    })
+}
+
 fn reconfigure_highlights(config: &SyntaxConfig, recognized_names: &[String]) {
     config.configure(move |capture_name| {
         let capture_parts: Vec<_> = capture_name.split('.').collect();
@@ -334,6 +385,11 @@ impl Loader {
 
     pub fn language(&self, lang: Language) -> &LanguageData {
         &self.languages[lang.idx()]
+    }
+
+    /// Whether the grammar and queries of `lang` have already been loaded and compiled.
+    pub fn is_syntax_config_loaded(&self, lang: Language) -> bool {
+        self.languages[lang.idx()].syntax.get().is_some()
     }
 
     pub fn language_for_name(&self, name: impl PartialEq<String>) -> Option<Language> {
