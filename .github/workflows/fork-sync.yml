@@ -1,0 +1,337 @@
+# Rebases the fork onto upstream. See .github/fork/sync.sh.
+#
+# No credential is stored for any of it.
+#
+# - The rebased branch is pushed with the token of the run itself. That token may not
+#   create or change workflow files, which is fine: the workflow files of this branch are
+#   the same before and after a sync. Should GitHub refuse the push all the same, a token
+#   with the `contents` and `workflows` permissions in the secret SYNC_PUSH_TOKEN is used
+#   instead.
+# - When the rebase needs adapting, an agent does it. It gets its Anthropic credential
+#   through workload identity federation (.github/fork/anthropic.sh). Only the job the
+#   agent runs in may ask for one, and what it produces is built and tested again in a
+#   job that may not.
+#
+# Variables, optional:
+#   SYNC_MODEL          the model of the agent
+name: Fork sync
+on:
+  schedule:
+    # Mondays
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      check-federation:
+        description: Only check that this repository gets an Anthropic credential.
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_URL: https://github.com/helix-editor/helix.git
+  UPSTREAM_BRANCH: master
+  RUST_BACKTRACE: 1
+  HELIX_LOG_LEVEL: info
+  # The federation rule and what it gives access to. These name things, they are not
+  # credentials: the rule decides which repositories it accepts.
+  ANTHROPIC_FEDERATION_RULE_ID: fdrl_01G7cmcZvbYEevbf1bd8qKuX
+  ANTHROPIC_ORGANIZATION_ID: c5406233-2c20-4221-9714-582f46b7d1c5
+  ANTHROPIC_SERVICE_ACCOUNT_ID: svac_01NhkZmENkdoh7agahqtRT17
+  ANTHROPIC_WORKSPACE_ID: wrkspc_01RhioqjwJPrqNpo2cxqQ25E
+
+jobs:
+  rebase:
+    name: Rebase onto upstream
+    if: github.repository != 'helix-editor/helix' && !inputs.check-federation
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      changed: ${{ steps.prepare.outputs.changed }}
+      state: ${{ steps.prepare.outputs.state }}
+      old: ${{ steps.prepare.outputs.old }}
+      upstream: ${{ steps.prepare.outputs.upstream }}
+      infra: ${{ steps.prepare.outputs.infra }}
+      change: ${{ steps.prepare.outputs.change }}
+      # whether the rebase went through and the result builds and passes the tests
+      ready: ${{ steps.bundle.outputs.ready }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase
+        id: prepare
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # the copy used from here on: the working tree is about to change
+          cp .github/fork/sync.sh "$RUNNER_TEMP/"
+          bash "$RUNNER_TEMP/sync.sh" prepare
+
+      - name: Read the toolchain version
+        id: toolchain
+        if: steps.prepare.outputs.state == 'clean' && steps.prepare.outputs.changed == 'true'
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/rust-setup
+        if: steps.toolchain.outcome == 'success'
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+          cache-key: build
+          cache-grammars: 'true'
+
+      - name: Build and test
+        id: gate
+        if: steps.toolchain.outcome == 'success'
+        continue-on-error: true
+        run: bash "$RUNNER_TEMP/sync.sh" gate
+
+      - name: Bundle the commits
+        id: bundle
+        if: steps.gate.outcome == 'success'
+        env:
+          OLD: ${{ steps.prepare.outputs.old }}
+          UPSTREAM: ${{ steps.prepare.outputs.upstream }}
+        run: |
+          bash "$RUNNER_TEMP/sync.sh" check "$OLD" "$UPSTREAM"
+          git branch -f sync-result HEAD
+          git bundle create "$RUNNER_TEMP/sync.bundle" "$UPSTREAM..sync-result"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.bundle.outcome == 'success'
+        with:
+          name: sync
+          path: ${{ runner.temp }}/sync.bundle
+          retention-days: 7
+
+  # The only job that may ask for an Anthropic credential.
+  adapt:
+    name: Adapt the commits
+    needs: rebase
+    if: needs.rebase.outputs.changed == 'true' && needs.rebase.outputs.ready != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STATE: ${{ needs.rebase.outputs.state }}
+      OLD: ${{ needs.rebase.outputs.old }}
+      UPSTREAM: ${{ needs.rebase.outputs.upstream }}
+      INFRA: ${{ needs.rebase.outputs.infra }}
+      CHANGE: ${{ needs.rebase.outputs.change }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rebase
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp .github/fork/sync.sh .github/fork/anthropic.sh .github/fork/rebase-prompt.md "$RUNNER_TEMP/"
+          # the same rebase as before: the same commits onto the same upstream commit
+          bash "$RUNNER_TEMP/sync.sh" prepare "$UPSTREAM"
+
+      - name: Read the toolchain version
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+          cache-key: build
+          cache-grammars: 'true'
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@latest
+
+      - name: Let an agent adapt the commits
+        timeout-minutes: 32
+        env:
+          SYNC_MODEL: ${{ vars.SYNC_MODEL || 'claude-opus-5-5' }}
+          AGENT_TIMEOUT: 30m
+        run: |
+          {
+            cat "$RUNNER_TEMP/rebase-prompt.md"
+            printf '\n## This run\n\n'
+            printf -- '- state: %s\n' "$STATE"
+            printf -- '- the fork before the sync (old): %s\n' "$OLD"
+            printf -- '- upstream to rebase onto (upstream): %s\n' "$UPSTREAM"
+            printf -- '- infrastructure commit (infra): %s\n' "$INFRA"
+            printf -- '- change commit (change): %s\n' "$CHANGE"
+            printf -- '- helper script (SYNC): %s\n' "$RUNNER_TEMP/sync.sh"
+          } > "$RUNNER_TEMP/prompt.md"
+
+          bash "$RUNNER_TEMP/anthropic.sh" run "$RUNNER_TEMP/prompt.md" \
+            --permission-mode dontAsk \
+            --allowedTools Read Edit Write Grep Glob \
+              "Bash(git *)" "Bash(cargo *)" "Bash(bash $RUNNER_TEMP/sync.sh *)" \
+              "Bash(ls *)" "Bash(cat *)" "Bash(head *)" "Bash(tail *)" "Bash(grep *)" \
+              "Bash(rg *)" "Bash(sed *)" "Bash(wc *)" "Bash(find *)" "Bash(diff *)" \
+            --output-format stream-json --verbose \
+            > "$RUNNER_TEMP/agent.jsonl" || echo "::warning::The agent stopped with status $?."
+          tail -n 1 "$RUNNER_TEMP/agent.jsonl" | jq -r '.result // empty' >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Keep the agent's log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sync-agent-log
+          path: ${{ runner.temp }}/agent.jsonl
+          if-no-files-found: ignore
+
+      - name: Bundle the commits
+        run: |
+          test -z "$(git status --porcelain --untracked-files=no)" || { git status --short; exit 1; }
+          bash "$RUNNER_TEMP/sync.sh" check "$OLD" "$UPSTREAM"
+          git branch -f sync-result HEAD
+          git bundle create "$RUNNER_TEMP/sync.bundle" "$UPSTREAM..sync-result"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}/sync.bundle
+          retention-days: 7
+
+  # What the agent produced is built and tested where no credential can be asked for.
+  verify:
+    name: Build and test the adapted commits
+    needs: [rebase, adapt]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      OLD: ${{ needs.rebase.outputs.old }}
+      UPSTREAM: ${{ needs.rebase.outputs.upstream }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sync-candidate
+          path: ${{ runner.temp }}
+
+      - name: Check out the adapted commits
+        run: |
+          cp .github/fork/sync.sh "$RUNNER_TEMP/sync.sh"
+          git fetch -q --no-tags "$UPSTREAM_URL" "$UPSTREAM_BRANCH"
+          git fetch -q "$RUNNER_TEMP/sync.bundle" "refs/heads/sync-result:refs/heads/sync-result"
+          bash "$RUNNER_TEMP/sync.sh" check "$OLD" "$UPSTREAM" sync-result
+          git checkout -q --detach sync-result
+
+      - name: Read the toolchain version
+        id: toolchain
+        run: echo "channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/rust-setup
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          components: rustfmt, clippy
+          cache-key: build
+          cache-grammars: 'true'
+
+      - name: Build and test
+        run: bash "$RUNNER_TEMP/sync.sh" gate
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sync
+          path: ${{ runner.temp }}/sync.bundle
+          retention-days: 7
+
+  # Nothing from the rebased tree runs in this job: it only looks at the commits and
+  # pushes them.
+  push:
+    name: Push
+    needs: [rebase, verify]
+    if: ${{ !cancelled() && needs.rebase.outputs.changed == 'true' && (needs.rebase.outputs.ready == 'true' || needs.verify.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      OLD: ${{ needs.rebase.outputs.old }}
+      UPSTREAM: ${{ needs.rebase.outputs.upstream }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PUSH_TOKEN || github.token }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: sync
+          path: ${{ runner.temp }}
+
+      - name: Push the rebased branch
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$OLD" ]; then
+            echo "::error::master moved while the sync was running."
+            exit 1
+          fi
+          cp .github/fork/sync.sh "$RUNNER_TEMP/sync.sh"
+          git fetch -q --no-tags "$UPSTREAM_URL" "$UPSTREAM_BRANCH"
+          git fetch -q "$RUNNER_TEMP/sync.bundle" "refs/heads/sync-result:refs/heads/sync/next"
+          bash "$RUNNER_TEMP/sync.sh" check "$OLD" "$UPSTREAM" sync/next
+
+          # The branch as it was: a way back, and the other branch that has the same
+          # workflow files.
+          git push origin "+$OLD:refs/heads/sync/previous"
+          git push origin "sync/next:refs/heads/master" --force-with-lease="master:$OLD"
+
+  # Run by hand (the check-federation input) to see that the federation rule accepts this
+  # repository and that Claude Code gets its credential, without waiting for a rebase that
+  # needs the agent. Sends Claude one short billed message.
+  check-federation:
+    name: Check the Anthropic credential
+    if: github.repository != 'helix-editor/helix' && inputs.check-federation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Exchange an identity token
+        run: |
+          token=$(bash .github/fork/anthropic.sh access-token)
+          echo "::add-mask::$token"
+          echo "Anthropic accepted the identity token of this run."
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code@latest
+
+      - name: Call Claude through Claude Code
+        env:
+          SYNC_MODEL: ${{ vars.SYNC_MODEL || 'claude-opus-5-5' }}
+          AGENT_TIMEOUT: 3m
+        run: |
+          echo "Reply with the single word ok." > "$RUNNER_TEMP/prompt.md"
+          bash .github/fork/anthropic.sh run "$RUNNER_TEMP/prompt.md" --max-turns 1

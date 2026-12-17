@@ -102,6 +102,12 @@
 
         default = self.overlays.helix;
       };
+
+      # `programs.criickt.helix`: Home Manager's `programs.helix` with this flake's package.
+      homeModules = {
+        helix = import ./home-manager.nix self;
+        default = self.homeModules.helix;
+      };
     };
   nixConfig = {
     extra-substituters = [ "https://helix.cachix.org" ];
